@@ -15,6 +15,9 @@ It is used in phase 1 (the single-machine baseline), and from phase 2 on the sam
 | `sample.py` | Generates text from a checkpoint (requires sentencepiece + `sp_bpe_48k.model`) |
 | `fetch_shards.py` | Fetches shards from the coordinator API (`GET /api/shards/{name}`) and verifies their sha256 |
 | `explore.py` / `explore.html` | Next-token explorer: serves top-k candidates with probabilities for any prompt (`serve`, open in a browser) or writes a static candidate tree (`export`) |
+| `weights.py` | Weight / delta file format shared by server and clients (fp32, `lm_head` omitted because it is tied), Δ = W' − W_t, FedAvg `apply_deltas` |
+| `local_train.py` | Phase 2: one client-side local-training task (token range of a shard, H steps, lr from the global token count, AdamW state carried across rounds) and the `eval` task |
+| `weights_cli.py` | Called by the server in a subprocess: initial weights, FedAvg aggregation, delta file check |
 
 ## Setup (RTX 3060 machine)
 

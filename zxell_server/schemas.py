@@ -81,6 +81,47 @@ class WeightVersionOut(BaseModel):
     created_at: datetime
 
 
+# ---------- 分散学習の run（フェーズ 2） ----------
+
+
+class RunCreateIn(BaseModel):
+    """rounds.create_run の設定。例:
+    {"name": "S_fedavg_E1", "preset": "S", "total_tokens": 2949120000,
+     "lr": {"peak": 6e-4, "min_ratio": 0.1, "warmup_tokens": 16384000},
+     "large": {"batch": 32, "grad_accum": 1, "dtype": "bf16"},
+     "small": {"batch": 8, "grad_accum": 4, "dtype": "fp16", "fraction": 16},
+     "eval_every_rounds": 5, "eval_max_tokens": 1000000, "deadline_seconds": 3600}"""
+    name: str
+    preset: str = "S"
+    total_tokens: int
+    lr: Dict[str, Any] = Field(default_factory=dict)
+    large: Dict[str, Any] = Field(default_factory=dict)
+    small: Dict[str, Any] = Field(default_factory=dict)
+    model: Dict[str, Any] = Field(default_factory=dict)
+    ctx: Optional[int] = None
+    seed: int = 20260929
+    eval_every_rounds: int = 5
+    eval_max_tokens: int = 1_000_000
+    deadline_seconds: Optional[int] = None
+    max_train_shards: int = 0
+    max_task_tokens: int = 0  # スモーク用: 1 タスクのトークン範囲の上限
+
+
+class RunOut(BaseModel):
+    id: int
+    name: str
+    status: str
+    preset: str
+    current_round: int
+    base_version: Optional[int]
+    tokens_done: int
+    total_tokens: int
+    rounds: List[Dict[str, Any]]
+    contributions: Dict[str, int]
+    evals: List[Dict[str, Any]]
+    pending_slices: int
+
+
 # ---------- ステータス（ダッシュボード用） ----------
 
 
@@ -88,3 +129,4 @@ class StatusOut(BaseModel):
     tasks: Dict[str, Dict[str, int]]  # {タスク種別: {状態: 件数}}
     clients: List[ClientOut]
     latest_weight: Optional[WeightVersionOut]
+    runs: List[RunOut] = Field(default_factory=list)

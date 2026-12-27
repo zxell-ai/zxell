@@ -7,10 +7,11 @@ from typing import List, Optional
 
 from fastapi import Depends, FastAPI, File, Form, HTTPException, UploadFile
 from fastapi.responses import FileResponse
-from sqlalchemy import func, select, update
+from sqlalchemy import func, or_, select, update
 from sqlalchemy.orm import Session
 
 import models
+import rounds
 import schemas
 import storage
 from auth import get_current_client, require_admin
@@ -128,12 +129,17 @@ def create_tasks(body: List[schemas.TaskCreateIn], db: Session = Depends(get_db)
 @app.get("/api/tasks/next", response_model=schemas.TaskOut)
 def next_task(
     types: Optional[str] = None,
+    klass: Optional[str] = None,
     client: models.Client = Depends(get_current_client),
     db: Session = Depends(get_db),
 ):
     """リース付きタスク払い出し。types はカンマ区切りで希望タスク種別を絞り込める
-    （例: GPU 機は types=train、CPU 機は types=preprocess,eval,verify）。"""
+    （例: GPU 機は types=train、CPU 機は types=preprocess,eval,verify）。
+    klass（large / small）を付けると、その級向けに計画されたタスクだけを受け取る（フェーズ 2 のラウンド）。
+    省略時はクライアントの申告 VRAM から判定する。"""
     _requeue_expired(db)
+    rounds.tick(db)  # 締切を過ぎたラウンドがあればここで締めて次を開く
+    db.commit()
 
     stmt = (
         select(models.Task)
@@ -146,6 +152,9 @@ def next_task(
     if types:
         wanted = [t.strip() for t in types.split(",") if t.strip()]
         stmt = stmt.where(models.Task.type.in_(wanted))
+    klass = klass or rounds.client_class(client)
+    cls_col = models.Task.payload["client_class"].as_string()
+    stmt = stmt.where(or_(cls_col.is_(None), cls_col == klass))
 
     task = db.execute(stmt).scalars().first()
     if task is None:
@@ -169,6 +178,7 @@ def post_result(
     base_weight_version: Optional[int] = Form(None),
     metrics: Optional[str] = Form(None),  # JSON 文字列
     artifact: Optional[UploadFile] = File(None),  # Δ（重み差分）等のバイナリ
+    artifact_sha256: Optional[str] = Form(None),  # 送信側で計算した Δ ファイルのハッシュ（転送破損の検出）
     client: models.Client = Depends(get_current_client),
     db: Session = Depends(get_db),
 ):
@@ -207,6 +217,23 @@ def post_result(
         with dest.open("wb") as f:
             shutil.copyfileobj(artifact.file, f)
         artifact_path = str(dest.relative_to(settings.storage_dir))
+        if artifact_sha256 and storage.sha256_of(dest) != artifact_sha256:
+            dest.unlink(missing_ok=True)
+            raise HTTPException(status_code=422, detail="artifact sha256 mismatch (transfer corrupted); resend")
+
+    status_ = "received"
+    if task.type == "train" and "run_id" in (task.payload or {}):
+        # フェーズ 2 のラウンド: 基準版が現在の版か・Δ ファイルが正しい形式かを検査する
+        if artifact_path is None:
+            raise HTTPException(status_code=422, detail="train task requires a delta artifact")
+        ok, detail = rounds.check_train_result(db, task, base_weight_version, artifact_path)
+        if not ok:
+            rounds.requeue_slice(db, task)  # 古い基準版の Δ は使えない。スライスを戻して次ラウンドでやり直す
+            db.commit()
+            raise HTTPException(status_code=409, detail="result not accepted: %s" % detail)
+        status_ = "verified"
+    elif task.type == "eval":
+        status_ = "verified"
 
     result = models.Result(
         task_id=task.id,
@@ -214,13 +241,71 @@ def post_result(
         base_weight_version=base_weight_version,
         metrics=metrics_dict,
         artifact_path=artifact_path,
+        status=status_,
     )
     task.status = "done"
     task.lease_expires_at = None
     task.updated_at = utcnow()
     db.add(result)
     db.commit()
+    rounds.tick(db)  # 全員そろえばここでラウンドが締まり、次の版が公開される
+    db.commit()
+    db.refresh(result)
     return result
+
+
+# ---------- 分散学習の run（フェーズ 2） ----------
+
+
+@app.post("/api/runs", response_model=schemas.RunOut, dependencies=[Depends(require_admin)])
+def create_run(body: schemas.RunCreateIn, db: Session = Depends(get_db)):
+    """管理用: 分散学習の run を開始する。初期重み W_0 をサーバで生成して登録し、ラウンド 1 を開く。"""
+    cfg = body.model_dump(exclude_none=True)
+    try:
+        run = rounds.create_run(db, cfg)
+    except (ValueError, KeyError) as e:
+        raise HTTPException(status_code=422, detail=str(e))
+    return rounds.run_summary(db, run)
+
+
+@app.get("/api/runs", response_model=List[schemas.RunOut], dependencies=[Depends(require_admin)])
+def list_runs(db: Session = Depends(get_db)):
+    runs_ = db.execute(select(models.Run).order_by(models.Run.id)).scalars().all()
+    return [rounds.run_summary(db, r) for r in runs_]
+
+
+@app.get("/api/runs/{run_id}", response_model=schemas.RunOut, dependencies=[Depends(require_admin)])
+def get_run(run_id: int, db: Session = Depends(get_db)):
+    run = db.get(models.Run, run_id)
+    if run is None:
+        raise HTTPException(status_code=404, detail="Run not found")
+    return rounds.run_summary(db, run)
+
+
+@app.post("/api/runs/{run_id}/tick", response_model=schemas.RunOut, dependencies=[Depends(require_admin)])
+def tick_run(run_id: int, db: Session = Depends(get_db)):
+    """管理用: ラウンドの締め判定を今すぐ行う（通常は払い出し・結果受領のたびに自動で行われる）。"""
+    run = db.get(models.Run, run_id)
+    if run is None:
+        raise HTTPException(status_code=404, detail="Run not found")
+    _requeue_expired(db)
+    rounds.tick(db)
+    db.commit()
+    return rounds.run_summary(db, run)
+
+
+@app.post("/api/runs/{run_id}/stop", response_model=schemas.RunOut, dependencies=[Depends(require_admin)])
+def stop_run(run_id: int, db: Session = Depends(get_db)):
+    """管理用: run を止める（開いているラウンドの未処理タスクは cancelled にする）。"""
+    run = db.get(models.Run, run_id)
+    if run is None:
+        raise HTTPException(status_code=404, detail="Run not found")
+    run.status = "stopped"
+    db.execute(update(models.Task).where(models.Task.status.in_(("pending", "processing")),
+                                         models.Task.payload["run_id"].as_integer() == run.id)
+               .values(status="cancelled", lease_expires_at=None, updated_at=utcnow()))
+    db.commit()
+    return rounds.run_summary(db, run)
 
 
 # ---------- 重み配布 ----------
@@ -338,6 +423,7 @@ def status(db: Session = Depends(get_db)):
     """管理用: タスク集計・クライアント一覧・最新重み（ダッシュボードのデータ源）。
     LAN 外からも到達しうるため X-Admin-Key 必須とした。"""
     _requeue_expired(db)
+    rounds.tick(db)
     db.commit()
 
     rows = db.execute(
@@ -356,8 +442,10 @@ def status(db: Session = Depends(get_db)):
         .scalars()
         .first()
     )
+    runs_ = db.execute(select(models.Run).order_by(models.Run.id.desc()).limit(5)).scalars().all()
     return schemas.StatusOut(
         tasks=tasks,
         clients=[schemas.ClientOut.model_validate(c) for c in clients],
         latest_weight=schemas.WeightVersionOut.model_validate(latest) if latest else None,
+        runs=[rounds.run_summary(db, r) for r in runs_],
     )

@@ -87,6 +87,41 @@ class Result(Base):
     created_at = Column(DateTime(timezone=True), nullable=False, default=utcnow)
 
 
+class Run(Base):
+    """分散学習の実行単位(フェーズ 2)。設定・シャードの割当カーソル・進捗を持つ。rounds.py が管理する。"""
+
+    __tablename__ = "runs"
+
+    id = Column(Integer, primary_key=True)
+    name = Column(String, nullable=False)
+    status = Column(String, nullable=False, default="running")  # running / done / stopped
+    config = Column(JSON, nullable=False)
+    current_round = Column(Integer, nullable=False, default=0)
+    base_version = Column(Integer, ForeignKey("weight_versions.version"), nullable=True)
+    tokens_done = Column(BigInteger, nullable=False, default=0)
+    created_at = Column(DateTime(timezone=True), nullable=False, default=utcnow)
+    updated_at = Column(DateTime(timezone=True), nullable=False, default=utcnow, onupdate=utcnow)
+
+
+class Round(Base):
+    """同期ラウンド。基準版 → 各クライアントの Δ → 集約 → 結果版。"""
+
+    __tablename__ = "rounds"
+
+    id = Column(Integer, primary_key=True)
+    run_id = Column(Integer, ForeignKey("runs.id"), nullable=False, index=True)
+    number = Column(Integer, nullable=False)
+    base_version = Column(Integer, nullable=False)
+    status = Column(String, nullable=False, default="open")  # open / closed
+    opened_at = Column(DateTime(timezone=True), nullable=False, default=utcnow)
+    deadline_at = Column(DateTime(timezone=True), nullable=False)
+    closed_at = Column(DateTime(timezone=True), nullable=True)
+    result_version = Column(Integer, nullable=True)
+    tokens = Column(BigInteger, nullable=False, default=0)
+    n_results = Column(Integer, nullable=False, default=0)
+    info = Column(JSON, nullable=True)  # 計画したスライス、クライアント別の寄与、却下した結果
+
+
 class WeightVersion(Base):
     """グローバル重みのスナップショット管理。実体はストレージ内のファイル。"""
 

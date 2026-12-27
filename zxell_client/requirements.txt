@@ -1,2 +1,4 @@
-# zxell_client v1（ダミー処理版）の依存。学習実装時に torch 等を追加する
+# zxell_client v2 の依存。学習・評価は ../zxell_model を import するので、その依存も同じ環境に入れる:
+#   pip install --index-url https://download.pytorch.org/whl/cu128 torch   # GPU 機(Windows の GTX 1050 は cu126)
+#   pip install numpy sentencepiece
 requests>=2.31

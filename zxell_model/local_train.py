@@ -1,0 +1,161 @@
+"""クライアントの局所学習(フェーズ 2)。train.py のループを「タスク 1 個分」の関数にしたもの。
+
+サーバから受け取った基準重み W_t と train タスク(シャード名・トークン範囲・ステップ数・lr の
+決め方)で H ステップ学習し、Δ = W' − W_t と統計を返す。optimizer(AdamW)の状態は
+クライアントがラウンドをまたいで保持する(client_state として受け渡す — DiLoCo と同じ流儀)。
+
+lr はグローバル消費トークン数 g から決める(ベースラインと同じ形):
+  g < warmup_tokens         : peak · g / warmup_tokens
+  それ以降 cosine で peak → peak·min_ratio(total_tokens で到達)
+
+タスク payload(train)の例:
+  {"shard": "train_017.bin", "tok_start": 0, "tok_end": 50000000,
+   "steps": 1530, "batch": 32, "grad_accum": 1, "ctx": 1024, "dtype": "bf16", "seed": 12345,
+   "lr": {"peak": 6e-4, "min_ratio": 0.1, "warmup_tokens": 16384000,
+          "total_tokens": 2949120000, "global_tokens_at_start": 583000000}}
+"""
+
+import math
+import time
+from pathlib import Path
+
+import numpy as np
+import torch
+
+from config import ModelConfig
+from data import evaluate, load_shard
+from model import GPT
+from weights import delta, delta_norm, restore_tied, strip_tied
+
+
+def lr_at_tokens(g, lr):
+    if g < lr["warmup_tokens"]:
+        return lr["peak"] * (g + 1) / lr["warmup_tokens"]
+    if g >= lr["total_tokens"]:
+        return lr["peak"] * lr["min_ratio"]
+    p = (g - lr["warmup_tokens"]) / max(1, lr["total_tokens"] - lr["warmup_tokens"])
+    return lr["peak"] * (lr["min_ratio"] + (1 - lr["min_ratio"]) * 0.5 * (1 + math.cos(math.pi * p)))
+
+
+class RangeSampler:
+    """1 シャードのトークン範囲 [tok_start, tok_end) からランダムに ctx+1 の窓を切り出す。"""
+
+    def __init__(self, shard_path, tok_start, tok_end, ctx, seed):
+        self.data = load_shard(shard_path)
+        self.lo = max(0, tok_start)
+        self.hi = min(len(self.data), tok_end)
+        self.ctx = ctx
+        assert self.hi - self.lo > ctx + 1, "token range too small for ctx"
+        self.rng = np.random.default_rng(seed)
+
+    def batch(self, batch_size, device):
+        xs, ys = [], []
+        for _ in range(batch_size):
+            s = self.rng.integers(self.lo, self.hi - self.ctx - 1)
+            chunk = torch.from_numpy(self.data[s:s + self.ctx + 1].astype(np.int64))
+            xs.append(chunk[:-1])
+            ys.append(chunk[1:])
+        return torch.stack(xs).to(device, non_blocking=True), torch.stack(ys).to(device, non_blocking=True)
+
+
+def _autocast(device, dtype):
+    if device.type != "cuda" or dtype == "fp32":
+        return None
+    return torch.bfloat16 if dtype == "bf16" else torch.float16
+
+
+def run_local_training(config, base_tensors, task, shards_dir, device, client_state=None, log=print):
+    """1 タスク分の局所学習。戻り値: (delta_tensors, metrics, new_client_state)。
+
+    config: ModelConfig / base_tensors: strip_tied 済み fp32 dict(W_t)
+    client_state: 前ラウンドから持ち越す {"optimizer": state_dict, "config": ...}(無ければ新規)
+    """
+    device = torch.device(device)
+    model = GPT(config).to(device)
+    model.load_state_dict(restore_tied(base_tensors))
+    model.train()
+    ac_dtype = _autocast(device, task.get("dtype", "bf16"))
+    scaler = torch.amp.GradScaler("cuda") if ac_dtype == torch.float16 else None
+
+    decay = [p for n, p in model.named_parameters() if p.dim() >= 2]
+    no_decay = [p for n, p in model.named_parameters() if p.dim() < 2]
+    opt = torch.optim.AdamW([{"params": decay, "weight_decay": task.get("wd", 0.1)},
+                             {"params": no_decay, "weight_decay": 0.0}],
+                            lr=task["lr"]["peak"], betas=(0.9, 0.95), fused=(device.type == "cuda"))
+    if client_state and client_state.get("optimizer") and client_state.get("config") == config.to_dict():
+        try:
+            opt.load_state_dict(client_state["optimizer"])
+        except Exception as e:  # noqa: BLE001 - 持ち越し状態が壊れていても学習は続ける
+            log("client_state の optimizer を読めないため新規に始めます: %s" % e)
+
+    sampler = RangeSampler(Path(shards_dir) / task["shard"], task["tok_start"], task["tok_end"], task["ctx"], task["seed"])
+    batch, accum, ctx = task["batch"], task.get("grad_accum", 1), task["ctx"]
+    tokens_per_step = batch * accum * ctx
+    g0 = task["lr"]["global_tokens_at_start"]
+    losses = []
+    t0 = time.time()
+    for step in range(task["steps"]):
+        lr = lr_at_tokens(g0 + step * tokens_per_step, task["lr"])
+        for grp in opt.param_groups:
+            grp["lr"] = lr
+        loss_acc = 0.0
+        for _ in range(accum):
+            x, y = sampler.batch(batch, device)
+            with torch.autocast(device_type=device.type, dtype=ac_dtype, enabled=ac_dtype is not None):
+                _, loss = model(x, y)
+            if scaler:
+                scaler.scale(loss / accum).backward()
+            else:
+                (loss / accum).backward()
+            loss_acc += loss.item() / accum
+        if scaler:
+            scaler.unscale_(opt)
+        torch.nn.utils.clip_grad_norm_(model.parameters(), task.get("clip", 1.0))
+        if scaler:
+            scaler.step(opt)
+            scaler.update()
+        else:
+            opt.step()
+        opt.zero_grad(set_to_none=True)
+        losses.append(loss_acc)
+        if (step + 1) % max(1, task["steps"] // 10) == 0 or step == 0:
+            log("local step %d/%d loss %.4f lr %.2e" % (step + 1, task["steps"], loss_acc, lr))
+
+    elapsed = time.time() - t0
+    after = strip_tied(model.state_dict())
+    d = delta(after, base_tensors)
+    metrics = {
+        "tokens": task["steps"] * tokens_per_step, "steps": task["steps"],
+        "loss_first": round(losses[0], 4), "loss_last": round(losses[-1], 4),
+        "loss_mean": round(float(np.mean(losses)), 4),
+        "elapsed_s": round(elapsed, 1), "tok_per_s": round(task["steps"] * tokens_per_step / max(elapsed, 1e-6)),
+        "delta_norm": round(delta_norm(d), 4), "device": str(device),
+        "dtype": task.get("dtype", "bf16"),
+    }
+    new_state = {"optimizer": opt.state_dict(), "config": config.to_dict()}
+    return d, metrics, new_state
+
+
+def run_eval_task(config, tensors, task, shards_dir, device):
+    """eval タスク: 指定分割(val / test)の言語別 PPL。"""
+    device = torch.device(device)
+    model = GPT(config).to(device)
+    model.load_state_dict(restore_tied(tensors))
+    shard = Path(shards_dir) / ("%s_000.bin" % task.get("split", "val"))
+    ac = _autocast(device, task.get("dtype", "bf16"))
+    res = evaluate(model, shard, config.ctx, device, batch_size=task.get("batch", 8),
+                   max_tokens=task.get("max_tokens", 1_000_000), autocast_dtype=ac)
+    return {"split": task.get("split", "val"), "weight_version": task.get("weight_version"),
+            **{k: round(v["ppl"], 3) for k, v in res.items()},
+            "tokens_evaluated": res["all"]["tokens"]}
+
+
+def fresh_init_tensors(config, seed):
+    """ラウンド 0 の初期重み(サーバがゼロから作る。ベースラインと同じ初期化規則)。"""
+    torch.manual_seed(seed)
+    model = GPT(config)
+    return strip_tied(model.state_dict())
+
+
+def config_from_task(task):
+    return ModelConfig.from_dict(task["model"])

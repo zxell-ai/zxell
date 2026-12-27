@@ -7,7 +7,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 zxell is a distributed AI training project: a multilingual news-article corpus (~8M articles / ~6.5B tokens in English/German/French/Japanese) is used to train a from-scratch GPT-style language model, with computation distributed across low-spec client machines instead of high-end GPUs. This monorepo contains:
 
 - `zxell_server/` — the coordination server (FastAPI). Clients register, lease tasks, and post results; the server also versions/distributes model weights and training shards.
-- `zxell_client/` — client v1 (Windows/Linux). Register → wait for approval → lease task → process → post result. Task processing is still a dummy loop; real training lands in phase 2.
+- `zxell_client/` — client v2 (Windows/Linux). Register → wait for approval → lease task → process → post result. `train` runs real local training via `zxell_model/local_train.py` and posts a weight delta; `eval` measures per-language perplexity; `preprocess`/`verify` are still dummies.
 - `zxell_prep/` — phase-1 data preparation scripts (see below).
 - `website/` — static landing pages for https://zxell.ai (`index.html` English, `ja/index.html` Japanese), deployed by copying to `/var/www/zxell.ai/`.
 
@@ -33,7 +33,7 @@ There are currently no tests or lint configuration.
 
 ## Architecture
 
-Single FastAPI app (`zxell_server/main.py`) over four tables (`models.py`):
+Single FastAPI app (`zxell_server/main.py`) over six tables (`models.py`):
 
 - `clients` — approval-gated workers (`pending` → `approved` / `disabled`), per-client `api_key`, `capabilities` JSON, `trust_score`.
 - `tasks` — leased work queue: `type` (`preprocess` / `train` / `eval` / `verify`), JSON `payload`, `status` (`pending` → `leased` → `done`/`failed`), lease expiry with automatic re-queue and `max_attempts`.
@@ -42,7 +42,11 @@ Single FastAPI app (`zxell_server/main.py`) over four tables (`models.py`):
 
 Auth (`auth.py`): every client API requires the `X-API-Key` header of an approved client (401/403 otherwise); admin APIs (client approval, task creation, weight upload, `/api/status`) require `X-Admin-Key`. `/dashboard` serves a static admin dashboard (`dashboard.html`) that calls `/api/status` with the admin key.
 
-Key endpoints: `POST /api/clients/register`, `GET /api/clients`, `POST /api/clients/{id}/approve`, `POST /api/clients/{id}/disable`, `POST /api/tasks`, `GET /api/tasks/next` (leases one task, `FOR UPDATE SKIP LOCKED`), `POST /api/results`, `POST /api/weights` / `GET /api/weights/latest|{version}|{version}/download`, `GET /api/shards/{name}`, `GET /api/status`.
+- `runs` / `rounds` — phase-2 distributed training (`rounds.py`): a run holds the config and shard cursors; each synchronous round issues one `train` task per approved client (`large` = whole shard, `small` = 1/16 shard, chosen by reported VRAM), closes when all tasks are done or the deadline passes, aggregates the deltas by FedAvg weighted by tokens, registers the new weight version and opens the next round. Closing is triggered from the API calls themselves (`tick()`), serialized with a process lock plus `FOR UPDATE` on the run row, and commits while holding the lock. Weight init / aggregation / delta checks shell out to `zxell_model/weights_cli.py` (`ZXELL_MODEL_PYTHON`, default `../zxell_model/.venv/bin/python`) because both directories have a `config.py` and the server venv has no torch. Transfer format is fp32 (`zxell_model/weights.py`, `lm_head` omitted); compression is a phase-3 topic.
+
+Key endpoints: `POST /api/clients/register`, `GET /api/clients`, `POST /api/clients/{id}/approve`, `POST /api/clients/{id}/disable`, `POST /api/tasks`, `GET /api/tasks/next?types=&klass=` (leases one task, `FOR UPDATE SKIP LOCKED`), `POST /api/results` (with `artifact_sha256`; phase-2 train results are checked for base version and delta format, stale → 409 and the slice is re-queued), `POST /api/weights` / `GET /api/weights/latest|{version}|{version}/download`, `GET /api/shards/{name}`, `POST /api/runs`, `GET /api/runs[/{id}]`, `POST /api/runs/{id}/tick|stop`, `GET /api/status`.
+
+Smoke-testing the server on one machine: `ZXELL_DB_URL=sqlite:///…` (SQLite transactions are started with `BEGIN IMMEDIATE`; production is PostgreSQL), a temp `ZXELL_STORAGE_DIR` with a few shards symlinked, a run with `preset tiny`, `max_train_shards`, `max_task_tokens`, and two `zxell_client/client.py` processes with `--klass large/small --device cpu --vram-gb`. Never run `pkill -f` with a pattern that also matches the command line you are running it from (the whole chain gets killed, exit 144); stop and start in separate commands.
 
 ## Data preparation (`zxell_prep/`)
 

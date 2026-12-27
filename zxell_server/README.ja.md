@@ -48,8 +48,12 @@ uvicorn main:app --host 0.0.0.0 --port 8000
 | `POST /api/clients/{id}/approve` | 管理 | 承認（API キー有効化） |
 | `POST /api/clients/{id}/disable` | 管理 | 無効化（却下・強制離脱） |
 | `POST /api/tasks` | 管理 | タスク一括投入 |
-| `GET /api/tasks/next?types=train` | クライアント | リース付きタスク払い出し（types で種別絞り込み） |
-| `POST /api/results` | クライアント | 結果提出（multipart: task_id / base_weight_version / metrics / artifact） |
+| `GET /api/tasks/next?types=train&klass=large` | クライアント | リース付きタスク払い出し（types で種別絞り込み。`klass` = large / small でその級向けに計画されたタスクだけを受け取る。省略時は申告 VRAM から判定） |
+| `POST /api/results` | クライアント | 結果提出（multipart: task_id / base_weight_version / metrics / artifact / artifact_sha256）。フェーズ 2 の `train` は基準版の照合（ずれていれば 409 でスライスを再キュー）と Δ ファイルの形式検査を行う |
+| `POST /api/runs` | 管理 | 分散学習の run を開始（フェーズ 2）: 初期重みを生成してラウンド 1 を開く |
+| `GET /api/runs`, `GET /api/runs/{id}` | 管理 | run の要約: 現在のラウンド・基準版・消費トークン・ラウンド別の寄与・eval 結果 |
+| `POST /api/runs/{id}/tick` | 管理 | 開いているラウンドを今すぐ締め判定（通常は自動） |
+| `POST /api/runs/{id}/stop` | 管理 | run を停止（未処理タスクは cancelled） |
 | `POST /api/weights` | 管理 | グローバル重みスナップショット登録 |
 | `GET /api/weights/latest` | クライアント | 最新重みのメタデータ |
 | `GET /api/weights/{version}` | クライアント | 指定バージョンのメタデータ |
@@ -59,6 +63,30 @@ uvicorn main:app --host 0.0.0.0 --port 8000
 
 タスク種別は `preprocess` / `train` / `eval` / `verify`。
 `train` の結果提出には `base_weight_version` が必須（ステイルネス対策）。
+
+## フェーズ 2: 同期ラウンド（FedAvg）
+
+分散学習は `rounds.py` が回す。*run* が設定とシャードの割当カーソルを持ち、各*ラウンド*で承認済みクライアント全員に
+現在のグローバル重み W_t を基準とする `train` タスクを 1 つずつ配る（`large` = VRAM 6GB 以上はシャード 1 個、
+`small` はシャードの 1/16）。全タスクが終わるかラウンドの締切を過ぎると、届いた Δ を処理トークン数で加重平均して
+W_{t+1} を新しい重み版として登録し、次のラウンドを開く。未完のスライスは後で再発行する。`eval_every_rounds` ラウンドごとに
+`eval` タスクで val の言語別パープレキシティを測る。重みの生成・集約・Δ の検査は `zxell_model/weights_cli.py` を
+サブプロセスで呼ぶ（モデルの venv が `../zxell_model/.venv` にない場合は `ZXELL_MODEL_PYTHON` で指定）ので、
+このサーバに torch は要らない。ラウンドの締めは API 呼び出し（払い出し・結果受領・ステータス）の中で行い、
+ロックと run 行の `SELECT ... FOR UPDATE` で直列化している。
+
+```bash
+curl -s -X POST -H "$ADMIN" -H 'Content-Type: application/json' localhost:8000/api/runs -d '{
+  "name": "S_fedavg", "preset": "S", "total_tokens": 2949120000,
+  "lr": {"peak": 6e-4, "min_ratio": 0.1, "warmup_tokens": 16384000},
+  "large": {"batch": 32, "grad_accum": 1, "dtype": "bf16"},
+  "small": {"batch": 8, "grad_accum": 4, "dtype": "fp16", "fraction": 16},
+  "eval_every_rounds": 5, "eval_max_tokens": 1000000, "deadline_seconds": 3600}'
+curl -s -H "$ADMIN" localhost:8000/api/runs/1
+```
+
+1 台でのスモークテストは SQLite（`ZXELL_DB_URL=sqlite:///path/t.db`。トランザクションは `BEGIN IMMEDIATE` で開始）と
+`tiny` プリセット、`max_train_shards` / `max_task_tokens` でタスクを小さくして行う。
 
 ## curl 例
 

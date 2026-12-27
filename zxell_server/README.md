@@ -48,8 +48,12 @@ so adding a column to an existing table requires a manual ALTER).
 | `POST /api/clients/{id}/approve` | admin | Approve (activates the API key) |
 | `POST /api/clients/{id}/disable` | admin | Disable (reject or force out) |
 | `POST /api/tasks` | admin | Create tasks in bulk |
-| `GET /api/tasks/next?types=train` | client | Lease the next task (filter by task type with `types`) |
-| `POST /api/results` | client | Submit a result (multipart: task_id / base_weight_version / metrics / artifact) |
+| `GET /api/tasks/next?types=train&klass=large` | client | Lease the next task (filter by task type with `types`; `klass` = large / small picks the tasks planned for that client class, default from the client's reported VRAM) |
+| `POST /api/results` | client | Submit a result (multipart: task_id / base_weight_version / metrics / artifact / artifact_sha256). For a phase-2 `train` task the server checks the base version (stale → 409 and the slice is re-queued) and the delta file format |
+| `POST /api/runs` | admin | Start a distributed training run (phase 2): generates the initial weights, opens round 1 |
+| `GET /api/runs`, `GET /api/runs/{id}` | admin | Run summary: current round, base version, tokens done, per-round contributions, eval results |
+| `POST /api/runs/{id}/tick` | admin | Close the open round now if it is complete or past its deadline (normally automatic) |
+| `POST /api/runs/{id}/stop` | admin | Stop a run (cancels its pending tasks) |
 | `POST /api/weights` | admin | Register a global weight snapshot |
 | `GET /api/weights/latest` | client | Metadata of the latest weights |
 | `GET /api/weights/{version}` | client | Metadata of a given version |
@@ -59,6 +63,31 @@ so adding a column to an existing table requires a manual ALTER).
 
 Task types are `preprocess` / `train` / `eval` / `verify`.
 Submitting a `train` result requires `base_weight_version` (to handle staleness).
+
+## Phase 2: synchronous rounds (FedAvg)
+
+`rounds.py` runs the distributed training: a *run* holds the configuration and a shard cursor, each *round* hands
+every approved client one `train` task against the current global weights W_t (a `large` client — 6 GB VRAM or more —
+gets a whole shard, a `small` client gets 1/16 of a shard), and when all tasks are done or the round's deadline passes
+the server averages the submitted deltas weighted by tokens processed, registers W_{t+1} as a new weight version and
+opens the next round. Unfinished slices are re-issued later; every `eval_every_rounds` rounds an `eval` task measures
+per-language perplexity on val. Weight generation, aggregation and delta checks run in a subprocess of
+`zxell_model/weights_cli.py` (set `ZXELL_MODEL_PYTHON` if the model venv is not at `../zxell_model/.venv`), so this
+server needs no torch. Round closing happens inside the API calls themselves (task lease, result submission, status),
+serialized with a lock and `SELECT ... FOR UPDATE` on the run row.
+
+```bash
+curl -s -X POST -H "$ADMIN" -H 'Content-Type: application/json' localhost:8000/api/runs -d '{
+  "name": "S_fedavg", "preset": "S", "total_tokens": 2949120000,
+  "lr": {"peak": 6e-4, "min_ratio": 0.1, "warmup_tokens": 16384000},
+  "large": {"batch": 32, "grad_accum": 1, "dtype": "bf16"},
+  "small": {"batch": 8, "grad_accum": 4, "dtype": "fp16", "fraction": 16},
+  "eval_every_rounds": 5, "eval_max_tokens": 1000000, "deadline_seconds": 3600}'
+curl -s -H "$ADMIN" localhost:8000/api/runs/1
+```
+
+A smoke test on one machine uses SQLite (`ZXELL_DB_URL=sqlite:///path/t.db`, transactions are started with
+`BEGIN IMMEDIATE`) with a `tiny` preset and `max_train_shards` / `max_task_tokens` to keep tasks small.
 
 ## curl examples
 
