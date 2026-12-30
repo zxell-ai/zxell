@@ -70,8 +70,10 @@ Submitting a `train` result requires `base_weight_version` (to handle staleness)
 every approved client one `train` task against the current global weights W_t (a `large` client — 6 GB VRAM or more —
 gets a whole shard, a `small` client gets 1/16 of a shard), and when all tasks are done or the round's deadline passes
 the server averages the submitted deltas weighted by tokens processed, registers W_{t+1} as a new weight version and
-opens the next round. Unfinished slices are re-issued later; every `eval_every_rounds` rounds an `eval` task measures
-per-language perplexity on val. Weight generation, aggregation and delta checks run in a subprocess of
+opens the next round. `large` slices are taken from the front of the shard list, `small` slices from the back (skipping a
+short tail shard). Unfinished slices are re-issued later; every `eval_every_rounds` rounds an `eval` task measures
+per-language perplexity of W_t on val — it is issued with a higher priority than `train`, so the `large` client evaluates
+first and then trains (with a single client, a lower priority would starve the eval forever). Weight generation, aggregation and delta checks run in a subprocess of
 `zxell_model/weights_cli.py` (set `ZXELL_MODEL_PYTHON` if the model venv is not at `../zxell_model/.venv`), so this
 server needs no torch. Round closing happens inside the API calls themselves (task lease, result submission, status),
 serialized with a lock and `SELECT ... FOR UPDATE` on the run row.

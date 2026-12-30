@@ -100,6 +100,16 @@ def _shards_index():
     return [(s["name"], int(s["tokens"])) for s in idx["shards"] if s["split"] == "train"]
 
 
+def _small_start(shards):
+    """small が後ろから食べ始めるシャードの添字。末尾の端数シャード(例: train_111 は 1.3M トークンで、
+    1/16 スライスが 2 ステップ分しかない)は飛ばし、最大サイズの 9 割以上あるシャードから始める。"""
+    full = max(n for _, n in shards) * 0.9
+    for i in range(len(shards) - 1, -1, -1):
+        if shards[i][1] >= full:
+            return i
+    return len(shards) - 1
+
+
 def create_run(db: Session, cfg: dict) -> models.Run:
     """cfg: name, preset, total_tokens, lr{peak,min_ratio,warmup_tokens}, large{batch,grad_accum,dtype},
     small{batch,grad_accum,dtype,fraction}, seed, eval_every_rounds, eval_max_tokens, deadline_seconds,
@@ -126,7 +136,7 @@ def create_run(db: Session, cfg: dict) -> models.Run:
         "max_task_tokens": int(cfg.get("max_task_tokens", 0)),
         "shards": shards,                 # [(name, tokens)]
         "large_cursor": 0,                # 次に large に配るシャードの添字(前から)
-        "small_cursor": [len(shards) - 1, 0],  # [シャード添字(後ろから), スライス番号]
+        "small_cursor": [_small_start(shards), 0],  # [シャード添字(後ろから), スライス番号]
         "pending_slices": [],             # やり直し待ち [{"class","shard","tok_start","tok_end"}]
     }
     run = models.Run(name=cfg.get("name", "run"), config=config, status="running", current_round=0, tokens_done=0)
@@ -208,8 +218,9 @@ def open_round(db: Session, run: models.Run):
         db.add(task)
         planned.append(sl)
     if number % config["eval_every_rounds"] == 0:
-        # train より低い優先度: large はまず局所学習を済ませ、ラウンドの締め待ちの間に eval をこなす
-        db.add(models.Task(type="eval", priority=5, payload={
+        # train より高い優先度: large はラウンド冒頭で基準版 W_{t} を評価してから局所学習に入る。
+        # (train を優先すると、1 台構成では結果提出 → 即締め → 次の train 発行が続いて eval が永遠に後回しになる)
+        db.add(models.Task(type="eval", priority=20, payload={
             "run_id": run.id, "round": number, "weight_version": run.base_version, "client_class": "large",
             "split": "val", "max_tokens": config["eval_max_tokens"], "model": config["model"], "dtype": "bf16"}))
     run.config = config       # cursor の更新を書き戻す(JSON 列は再代入で変更検知)
