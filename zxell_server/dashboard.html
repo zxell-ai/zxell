@@ -24,17 +24,24 @@
   .st-done { color:var(--ok); } .st-processing { color:var(--accent); } .st-failed { color:var(--err); }
   #err { color:var(--err); margin-bottom:12px; min-height:1.2em; font-size:14px; }
   .meta { color:var(--muted); font-size:12.5px; margin-top:8px; }
+  .bar { height:10px; background:var(--line); border-radius:5px; overflow:hidden; margin:6px 0 10px; }
+  .bar > div { height:100%; background:var(--accent); }
+  .kv { display:flex; flex-wrap:wrap; gap:4px 18px; font-size:13.5px; margin-bottom:6px; }
+  .kv b { color:var(--muted); font-weight:500; margin-right:4px; }
+  .st-running { color:var(--accent); } .st-open { color:var(--warn); } .st-closed { color:var(--ok); } .st-stopped { color:var(--err); }
+  h3 { font-size:13px; color:var(--muted); margin:12px 0 4px; }
 </style>
 </head>
 <body>
 <main>
-  <h1>zxell 運用ダッシュボード v1</h1>
+  <h1>zxell 運用ダッシュボード v2</h1>
   <div class="sub">/api/status を 30 秒ごとに再取得します(管理キーはこのブラウザの localStorage にのみ保存)</div>
   <div class="keyrow">
     <input id="key" type="password" placeholder="X-Admin-Key を入力">
     <button onclick="saveKey()">接続</button>
   </div>
   <div id="err"></div>
+  <div id="runs"></div>
   <div class="card"><h2>タスク</h2><div id="tasks">—</div></div>
   <div class="card"><h2>クライアント</h2><div id="clients">—</div></div>
   <div class="card"><h2>最新グローバル重み</h2><div id="weight">—</div></div>
@@ -72,6 +79,8 @@ async function refresh() {
   $("err").textContent = "";
   const data = await resp.json();
 
+  renderRuns(data);
+
   const statuses = ["pending", "processing", "done", "failed"];
   let rows = "<table><tr><th>種別</th>" + statuses.map(s => `<th class=num>${s}</th>`).join("") + "</tr>";
   const types = Object.keys(data.tasks);
@@ -97,6 +106,68 @@ async function refresh() {
       `<div class="meta">sha256: ${esc(w.checksum_sha256)}</div>`
     : "未登録";
   $("updated").textContent = "最終更新: " + new Date().toLocaleString("ja-JP");
+}
+
+function fmtTok(n) {
+  n = Number(n || 0);
+  return n >= 1e9 ? (n / 1e9).toFixed(3) + " G" : n >= 1e6 ? (n / 1e6).toFixed(1) + " M" : String(n);
+}
+
+function minutes(a, b) {
+  if (!a || !b) return "";
+  const ms = new Date(b) - new Date(a);
+  return (ms / 60000).toFixed(1);
+}
+
+function renderRuns(data) {
+  const names = {};
+  for (const c of data.clients) names[c.id] = c.name;
+  const runs = data.runs || [];
+  if (!runs.length) { $("runs").innerHTML = ""; return; }
+  let html = "";
+  for (const r of runs) {
+    const pct = r.total_tokens ? Math.min(100, 100 * r.tokens_done / r.total_tokens) : 0;
+    const closed = r.rounds.filter(x => x.status === "closed" && x.n_results > 0 && x.opened_at && x.closed_at);
+    const avgMin = closed.length ? closed.reduce((a, x) => a + (new Date(x.closed_at) - new Date(x.opened_at)), 0) / closed.length / 60000 : 0;
+    const avgTok = closed.length ? closed.reduce((a, x) => a + x.tokens, 0) / closed.length : 0;
+    const remain = avgTok ? Math.ceil(Math.max(0, r.total_tokens - r.tokens_done) / avgTok) : null;
+    const eta = remain !== null && r.status === "running" ? `残り ${remain} ラウンド ≈ ${(remain * avgMin / 60).toFixed(1)} 時間` : "";
+    html += `<div class="card"><h2>run ${r.id}: ${esc(r.name)}</h2>` +
+      `<div class="kv"><span><b>状態</b><span class="st-${esc(r.status)}">${esc(r.status)}</span></span>` +
+      `<span><b>モデル</b>${esc(r.preset)}</span><span><b>ラウンド</b>${r.current_round}</span>` +
+      `<span><b>基準版</b>v${r.base_version ?? "—"}</span><span><b>再発行待ち</b>${r.pending_slices}</span>` +
+      (closed.length ? `<span><b>平均ラウンド</b>${avgMin.toFixed(1)} 分</span>` : "") + (eta ? `<span><b>見込み</b>${eta}</span>` : "") + `</div>` +
+      `<div class="bar"><div style="width:${pct.toFixed(2)}%"></div></div>` +
+      `<div class="meta">${fmtTok(r.tokens_done)} / ${fmtTok(r.total_tokens)} トークン(${pct.toFixed(1)}%)</div>`;
+
+    const contrib = Object.entries(r.contributions || {});
+    if (contrib.length) {
+      const tot = contrib.reduce((a, [, n]) => a + n, 0);
+      html += "<h3>寄与(トークン)</h3><table><tr><th>クライアント</th><th class=num>トークン</th><th class=num>割合</th></tr>";
+      for (const [cid, n] of contrib.sort((a, b) => b[1] - a[1]))
+        html += `<tr><td>${esc(names[cid] || cid.slice(0, 8))}</td><td class=num>${fmtTok(n)}</td><td class=num>${(100 * n / tot).toFixed(1)}%</td></tr>`;
+      html += "</table>";
+    }
+
+    const evals = (r.evals || []).filter(e => e.all !== undefined);
+    if (evals.length) {
+      html += "<h3>eval(val パープレキシティ、ラウンド冒頭の基準版)</h3><table><tr><th class=num>ラウンド</th><th class=num>版</th>" +
+        ["all", "en", "de", "fr", "ja"].map(k => `<th class=num>${k}</th>`).join("") + "</tr>";
+      for (const e of evals)
+        html += `<tr><td class=num>${e.round ?? ""}</td><td class=num>v${e.weight_version ?? ""}</td>` +
+          ["all", "en", "de", "fr", "ja"].map(k => `<td class=num>${e[k] !== undefined ? Number(e[k]).toFixed(2) : ""}</td>`).join("") + "</tr>";
+      html += "</table>";
+    }
+
+    const rows = r.rounds.slice().sort((a, b) => b.number - a.number).slice(0, 12);
+    html += `<h3>ラウンド(直近 ${rows.length} / ${r.rounds.length})</h3><table><tr><th class=num>#</th><th>状態</th><th>版</th><th class=num>トークン</th><th class=num>受理</th><th>開始</th><th>締め</th><th class=num>所要(分)</th></tr>`;
+    for (const x of rows)
+      html += `<tr><td class=num>${x.number}</td><td class="st-${esc(x.status)}">${esc(x.status)}</td>` +
+        `<td>v${x.base_version} → ${x.result_version ? "v" + x.result_version : "—"}</td><td class=num>${fmtTok(x.tokens)}</td>` +
+        `<td class=num>${x.n_results}</td><td>${fmtDate(x.opened_at)}</td><td>${fmtDate(x.closed_at)}</td><td class=num>${minutes(x.opened_at, x.closed_at)}</td></tr>`;
+    html += "</table></div>";
+  }
+  $("runs").innerHTML = html;
 }
 
 refresh();
