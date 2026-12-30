@@ -38,7 +38,12 @@ def lr_at_tokens(g, lr):
 
 
 class RangeSampler:
-    """1 シャードのトークン範囲 [tok_start, tok_end) からランダムに ctx+1 の窓を切り出す。"""
+    """1 シャードのトークン範囲 [tok_start, tok_end) を、ctx 刻みの窓(長さ ctx+1)に切ってシャッフルし、重複なしで配る。
+
+    以前は毎回ランダムな開始位置を引いていた(復元抽出)。1 タスク = シャード 1 個分(50M トークン)を 50M トークン分
+    引くと約 37% の位置は一度も使われず約 26% は 2 回以上使われ、ラウンド内で「見たデータ」の学習 loss が下がる一方 val が悪くなる
+    (E0 ラウンド 5: val 62.3 vs ベースライン 58.6)。ベースラインの TrainSampler は 5.5B トークン全体から引くので
+    実質重複なし。それに合わせて 1 パス目は全窓を 1 回ずつ使い、窓が尽きたら位置をずらして次のパスに入る。"""
 
     def __init__(self, shard_path, tok_start, tok_end, ctx, seed):
         self.data = load_shard(shard_path)
@@ -47,11 +52,25 @@ class RangeSampler:
         self.ctx = ctx
         assert self.hi - self.lo > ctx + 1, "token range too small for ctx"
         self.rng = np.random.default_rng(seed)
+        self.n_windows = (self.hi - self.lo - 1) // ctx     # 開始位置 lo + k*ctx、k < n_windows なら k*ctx + ctx + 1 <= hi - lo
+        self.passes = 0
+        self._new_pass()
+
+    def _new_pass(self):
+        # 2 パス目以降は窓の境界を 0..ctx-1 ずらす(同じ窓の繰り返しを避ける)。1 パス目はずらさない
+        self.shift = 0 if self.passes == 0 else int(self.rng.integers(0, self.ctx))
+        n = self.n_windows - (1 if self.shift else 0)
+        self.order = self.rng.permutation(n)
+        self.pos = 0
+        self.passes += 1
 
     def batch(self, batch_size, device):
         xs, ys = [], []
         for _ in range(batch_size):
-            s = self.rng.integers(self.lo, self.hi - self.ctx - 1)
+            if self.pos >= len(self.order):
+                self._new_pass()
+            s = self.lo + self.shift + int(self.order[self.pos]) * self.ctx
+            self.pos += 1
             chunk = torch.from_numpy(self.data[s:s + self.ctx + 1].astype(np.int64))
             xs.append(chunk[:-1])
             ys.append(chunk[1:])
