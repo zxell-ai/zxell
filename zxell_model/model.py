@@ -100,6 +100,7 @@ class Block(nn.Module):
 class GPT(nn.Module):
     def __init__(self, cfg: ModelConfig):
         super().__init__()
+        self.loss_chunk_seqs = LOSS_CHUNK_SEQS
         self.cfg = cfg
         self.tok_emb = nn.Embedding(cfg.vocab_size, cfg.d_model)
         self.blocks = nn.ModuleList(Block(cfg) for _ in range(cfg.n_layer))
@@ -146,7 +147,8 @@ class GPT(nn.Module):
             return self.lm_head(x), None
         # 学習時: logits 全体は返さず(メモリ節約)、チャンクごとに LM Head → 損失を計算する
         total = x.new_zeros((), dtype=torch.float32)
-        for xs, ts in zip(x.split(LOSS_CHUNK_SEQS, dim=0), targets.split(LOSS_CHUNK_SEQS, dim=0)):
+        n = self.loss_chunk_seqs   # 小さい GPU では 1 にして logits(48k 語彙)のピークを下げる
+        for xs, ts in zip(x.split(n, dim=0), targets.split(n, dim=0)):
             total = total + checkpoint(self._chunk_loss, xs, ts, use_reentrant=False)
         return None, total / targets.numel()
 

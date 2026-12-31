@@ -198,6 +198,7 @@ def _task_payload(run, rnd, sl):
         "dtype": klass["dtype"], "seed": c["seed"] * 1000 + rnd.number * 10 + (0 if sl["class"] == "large" else 1),
         "lr": {**c["lr"], "global_tokens_at_start": int(run.tokens_done)},
         "model": c["model"], "wd": 0.1, "clip": 1.0,
+        **({"loss_chunk": int(klass["loss_chunk"])} if klass.get("loss_chunk") else {}),
     }
 
 

@@ -2,7 +2,7 @@
 
 1050(2GB)に S が載るかの実測用。シャードもサーバも要らない(トークンは乱数)。
 使い方(Windows でも同じ):
-  python memcheck.py --preset S --dtype fp16 --batch 8 --grad-accum 4 --steps 20
+  python memcheck.py --preset S --dtype fp16 --batch 8 --grad-accum 4 --steps 20 --loss-chunk 1
   python memcheck.py --preset S --dtype bf16 --batch 32 --steps 20            # 3060 の large 相当
 出力は 1 行の JSON: peak_alloc_mb(テンソル実体の最大)、peak_reserved_mb(キャッシュ込み、nvidia-smi に近い)、tok_per_s。
 OOM なら "oom": true を返す(batch を半分にして --grad-accum を倍にする)。
@@ -26,6 +26,7 @@ def main():
     ap.add_argument("--grad-accum", type=int, default=4)
     ap.add_argument("--ctx", type=int, default=0, help="0 なら preset の ctx")
     ap.add_argument("--steps", type=int, default=20)
+    ap.add_argument("--loss-chunk", type=int, default=0, help="損失計算のチャンク(系列数)。0 なら既定(4)。小さい GPU は 1")
     ap.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
     args = ap.parse_args()
 
@@ -41,6 +42,9 @@ def main():
 
     try:
         model = GPT(cfg).to(device)
+        if args.loss_chunk:
+            model.loss_chunk_seqs = args.loss_chunk
+        out["loss_chunk"] = model.loss_chunk_seqs
         out["params"] = model.num_params()
         model.train()
         ac_dtype = _autocast(device, args.dtype)
