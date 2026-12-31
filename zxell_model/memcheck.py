@@ -28,6 +28,8 @@ def main():
     ap.add_argument("--steps", type=int, default=20)
     ap.add_argument("--loss-chunk-tokens", type=int, default=0, help="損失計算のチャンク(トークン数)。0 なら既定(4 系列分 = 4×ctx)。2GB の GPU は 512 程度")
     ap.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
+    ap.add_argument("--cpu-optimizer", action="store_true",
+                    help="AdamW の状態と fp32 マスター重みを CPU に置く(GPU には重みと勾配だけ: 2GB GPU 向けの実験)")
     args = ap.parse_args()
 
     cfg = PRESETS[args.preset]
@@ -51,8 +53,21 @@ def main():
         model.train()
         ac_dtype = _autocast(device, args.dtype)
         scaler = torch.amp.GradScaler("cuda") if ac_dtype == torch.float16 else None
-        opt = torch.optim.AdamW(model.parameters(), lr=1e-4, betas=(0.9, 0.95), fused=(device.type == "cuda"))
+        params = list(model.parameters())
+        if args.cpu_optimizer:
+            # マスター重みと AdamW 状態(計 348MB@S)を CPU に。毎ステップ勾配を CPU へ、更新後の重みを GPU へ戻す(116MB ずつ)
+            master = [p.detach().to("cpu", copy=True).float() for p in params]
+            for m_ in master:
+                m_.grad = torch.zeros_like(m_)
+            opt = torch.optim.AdamW(master, lr=1e-4, betas=(0.9, 0.95))
+            scaler = None
+            loss_scale = 2.0 ** 16 if ac_dtype == torch.float16 else 1.0   # 手製の動的ロススケール
+            good_steps = 0
+        else:
+            opt = torch.optim.AdamW(params, lr=1e-4, betas=(0.9, 0.95), fused=(device.type == "cuda"))
+        out["cpu_optimizer"] = bool(args.cpu_optimizer)
         gen = torch.Generator(device="cpu").manual_seed(0)
+        skipped = 0
         t0 = None
         for step in range(args.steps):
             if step == 2:  # ウォームアップ 2 ステップは速度に含めない
@@ -64,16 +79,41 @@ def main():
                 y = torch.randint(0, cfg.vocab_size, (args.batch, ctx), generator=gen).to(device)
                 with torch.autocast(device_type=device.type, dtype=ac_dtype, enabled=ac_dtype is not None):
                     _, loss = model(x, y)
-                (scaler.scale(loss / args.grad_accum) if scaler else loss / args.grad_accum).backward()
-            if scaler:
-                scaler.unscale_(opt)
-            torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
-            if scaler:
-                scaler.step(opt)
-                scaler.update()
+                if scaler:
+                    scaler.scale(loss / args.grad_accum).backward()
+                elif args.cpu_optimizer:
+                    (loss / args.grad_accum * loss_scale).backward()
+                else:
+                    (loss / args.grad_accum).backward()
+            if args.cpu_optimizer:
+                finite = all(torch.isfinite(p.grad).all().item() for p in params if p.grad is not None)
+                if not finite:          # fp16 のオーバーフロー: このステップは捨ててスケールを半分に
+                    loss_scale /= 2; good_steps = 0; skipped += 1
+                else:
+                    for p, m_ in zip(params, master):
+                        m_.grad.copy_(p.grad, non_blocking=True)
+                    if loss_scale != 1.0:
+                        for m_ in master:
+                            m_.grad.div_(loss_scale)
+                    torch.nn.utils.clip_grad_norm_(master, 1.0)
+                    opt.step()
+                    for p, m_ in zip(params, master):
+                        p.data.copy_(m_, non_blocking=True)
+                    good_steps += 1
+                    if good_steps % 1000 == 0:
+                        loss_scale *= 2
+                for p in params:
+                    p.grad = None
             else:
-                opt.step()
-            opt.zero_grad(set_to_none=True)
+                if scaler:
+                    scaler.unscale_(opt)
+                torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+                if scaler:
+                    scaler.step(opt)
+                    scaler.update()
+                else:
+                    opt.step()
+                opt.zero_grad(set_to_none=True)
         if device.type == "cuda":
             torch.cuda.synchronize(device)
         measured = max(args.steps - 2, 1)
@@ -81,6 +121,7 @@ def main():
         out["tok_per_s"] = round(measured * args.batch * args.grad_accum * ctx / max(elapsed, 1e-6))
         out["sec_per_step"] = round(elapsed / measured, 3)
         out["oom"] = False
+        out["skipped_steps"] = skipped
     except torch.OutOfMemoryError as e:
         out["oom"] = True
         out["oom_msg"] = str(e).split("\n")[0][:300]
