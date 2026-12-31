@@ -94,6 +94,8 @@ def run_local_training(config, base_tensors, task, shards_dir, device, client_st
     model.load_state_dict(restore_tied(base_tensors))
     if task.get("loss_chunk_tokens"):
         model.loss_chunk_tokens = int(task["loss_chunk_tokens"])
+    if task.get("grad_checkpoint"):
+        model.grad_checkpoint = True
     model.train()
     ac_dtype = _autocast(device, task.get("dtype", "bf16"))
     scaler = torch.amp.GradScaler("cuda") if ac_dtype == torch.float16 else None

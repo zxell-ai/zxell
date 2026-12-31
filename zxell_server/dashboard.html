@@ -152,10 +152,10 @@ function renderRuns(data) {
 
     const evals = (r.evals || []).filter(e => e.all !== undefined);
     if (evals.length) {
-      html += "<h3>eval(val パープレキシティ、ラウンド冒頭の基準版)</h3><table><tr><th class=num>ラウンド</th><th class=num>版</th>" +
+      html += "<h3>eval(val パープレキシティ、ラウンド冒頭の基準版)</h3><table><tr><th class=num>ラウンド</th><th class=num>版</th><th>split</th>" +
         ["all", "en", "de", "fr", "ja"].map(k => `<th class=num>${k}</th>`).join("") + "</tr>";
       for (const e of evals)
-        html += `<tr><td class=num>${e.round ?? ""}</td><td class=num>v${e.weight_version ?? ""}</td>` +
+        html += `<tr><td class=num>${e.round ?? ""}</td><td class=num>v${e.weight_version ?? ""}</td><td>${esc(e.split || "val")}${e.tokens_evaluated > 2e6 ? " 全量" : ""}</td>` +
           ["all", "en", "de", "fr", "ja"].map(k => `<td class=num>${e[k] !== undefined ? Number(e[k]).toFixed(2) : ""}</td>`).join("") + "</tr>";
       html += "</table>";
     }

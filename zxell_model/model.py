@@ -101,6 +101,7 @@ class GPT(nn.Module):
     def __init__(self, cfg: ModelConfig):
         super().__init__()
         self.loss_chunk_tokens = 0   # 0 = 既定(LOSS_CHUNK_SEQS 系列分)。小さい GPU 向けにタスクで上書き
+        self.grad_checkpoint = False  # True で各 Block を再計算(小さい GPU 向け)
         self.cfg = cfg
         self.tok_emb = nn.Embedding(cfg.vocab_size, cfg.d_model)
         self.blocks = nn.ModuleList(Block(cfg) for _ in range(cfg.n_layer))
@@ -141,7 +142,11 @@ class GPT(nn.Module):
         cos, sin = self._rope_for(idx.device)
         x = self.tok_emb(idx)
         for blk in self.blocks:
-            x = blk(x, cos, sin)
+            if self.grad_checkpoint and self.training and targets is not None:
+                # 層ごとの再計算: 活性(Pascal では T×T の注意行列を実体化する)を保持しない。計算は約 3 割増
+                x = checkpoint(blk, x, cos, sin, use_reentrant=False)
+            else:
+                x = blk(x, cos, sin)
         x = self.norm_f(x)
         if targets is None:
             return self.lm_head(x), None

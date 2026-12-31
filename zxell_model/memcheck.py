@@ -28,6 +28,7 @@ def main():
     ap.add_argument("--steps", type=int, default=20)
     ap.add_argument("--loss-chunk-tokens", type=int, default=0, help="損失計算のチャンク(トークン数)。0 なら既定(4 系列分 = 4×ctx)。2GB の GPU は 512 程度")
     ap.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
+    ap.add_argument("--grad-checkpoint", action="store_true", help="各 Block を再計算して活性を持たない(2GB GPU 向け)")
     ap.add_argument("--cpu-optimizer", action="store_true",
                     help="AdamW の状態と fp32 マスター重みを CPU に置く(GPU には重みと勾配だけ: 2GB GPU 向けの実験)")
     args = ap.parse_args()
@@ -49,6 +50,8 @@ def main():
         if args.loss_chunk_tokens:
             model.loss_chunk_tokens = args.loss_chunk_tokens
         out["loss_chunk_tokens"] = model.loss_chunk_tokens or 4 * ctx
+        model.grad_checkpoint = bool(args.grad_checkpoint)
+        out["grad_checkpoint"] = model.grad_checkpoint
         out["params"] = model.num_params()
         model.train()
         ac_dtype = _autocast(device, args.dtype)
