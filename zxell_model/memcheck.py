@@ -2,7 +2,7 @@
 
 1050(2GB)に S が載るかの実測用。シャードもサーバも要らない(トークンは乱数)。
 使い方(Windows でも同じ):
-  python memcheck.py --preset S --dtype fp16 --batch 8 --grad-accum 4 --steps 20 --loss-chunk 1
+  python memcheck.py --preset S --dtype fp16 --batch 8 --grad-accum 4 --steps 20 --loss-chunk-tokens 512
   python memcheck.py --preset S --dtype bf16 --batch 32 --steps 20            # 3060 の large 相当
 出力は 1 行の JSON: peak_alloc_mb(テンソル実体の最大)、peak_reserved_mb(キャッシュ込み、nvidia-smi に近い)、tok_per_s。
 OOM なら "oom": true を返す(batch を半分にして --grad-accum を倍にする)。
@@ -26,7 +26,7 @@ def main():
     ap.add_argument("--grad-accum", type=int, default=4)
     ap.add_argument("--ctx", type=int, default=0, help="0 なら preset の ctx")
     ap.add_argument("--steps", type=int, default=20)
-    ap.add_argument("--loss-chunk", type=int, default=0, help="損失計算のチャンク(系列数)。0 なら既定(4)。小さい GPU は 1")
+    ap.add_argument("--loss-chunk-tokens", type=int, default=0, help="損失計算のチャンク(トークン数)。0 なら既定(4 系列分 = 4×ctx)。2GB の GPU は 512 程度")
     ap.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
     args = ap.parse_args()
 
@@ -38,13 +38,15 @@ def main():
     if device.type == "cuda":
         out["gpu"] = torch.cuda.get_device_name(device)
         out["vram_total_mb"] = round(torch.cuda.get_device_properties(device).total_memory / 2**20)
+        free, total = torch.cuda.mem_get_info(device)   # CUDA コンテキスト生成後、テンソル確保前にドライバから見た空き
+        out["free_mb_before"] = round(free / 2**20)
         torch.cuda.reset_peak_memory_stats(device)
 
     try:
         model = GPT(cfg).to(device)
-        if args.loss_chunk:
-            model.loss_chunk_seqs = args.loss_chunk
-        out["loss_chunk"] = model.loss_chunk_seqs
+        if args.loss_chunk_tokens:
+            model.loss_chunk_tokens = args.loss_chunk_tokens
+        out["loss_chunk_tokens"] = model.loss_chunk_tokens or 4 * ctx
         out["params"] = model.num_params()
         model.train()
         ac_dtype = _autocast(device, args.dtype)
@@ -79,8 +81,9 @@ def main():
         out["tok_per_s"] = round(measured * args.batch * args.grad_accum * ctx / max(elapsed, 1e-6))
         out["sec_per_step"] = round(elapsed / measured, 3)
         out["oom"] = False
-    except torch.OutOfMemoryError as e:  # noqa: F841
+    except torch.OutOfMemoryError as e:
         out["oom"] = True
+        out["oom_msg"] = str(e).split("\n")[0][:300]
     if device.type == "cuda":
         out["peak_alloc_mb"] = round(torch.cuda.max_memory_allocated(device) / 2**20)
         out["peak_reserved_mb"] = round(torch.cuda.max_memory_reserved(device) / 2**20)

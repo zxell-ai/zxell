@@ -92,8 +92,8 @@ def run_local_training(config, base_tensors, task, shards_dir, device, client_st
     device = torch.device(device)
     model = GPT(config).to(device)
     model.load_state_dict(restore_tied(base_tensors))
-    if task.get("loss_chunk"):
-        model.loss_chunk_seqs = int(task["loss_chunk"])
+    if task.get("loss_chunk_tokens"):
+        model.loss_chunk_tokens = int(task["loss_chunk_tokens"])
     model.train()
     ac_dtype = _autocast(device, task.get("dtype", "bf16"))
     scaler = torch.amp.GradScaler("cuda") if ac_dtype == torch.float16 else None

@@ -100,7 +100,7 @@ class Block(nn.Module):
 class GPT(nn.Module):
     def __init__(self, cfg: ModelConfig):
         super().__init__()
-        self.loss_chunk_seqs = LOSS_CHUNK_SEQS
+        self.loss_chunk_tokens = 0   # 0 = 既定(LOSS_CHUNK_SEQS 系列分)。小さい GPU 向けにタスクで上書き
         self.cfg = cfg
         self.tok_emb = nn.Embedding(cfg.vocab_size, cfg.d_model)
         self.blocks = nn.ModuleList(Block(cfg) for _ in range(cfg.n_layer))
@@ -145,16 +145,20 @@ class GPT(nn.Module):
         x = self.norm_f(x)
         if targets is None:
             return self.lm_head(x), None
-        # 学習時: logits 全体は返さず(メモリ節約)、チャンクごとに LM Head → 損失を計算する
+        # 学習時: logits 全体は返さず(メモリ節約)、トークン行をチャンクに切って LM Head → 損失を計算する。
+        # 既定は 4 系列分(LOSS_CHUNK_SEQS × ctx)。2GB の GPU では 512 トークン程度まで下げる(48k 語彙の logits が
+        # fp16 + fp32 コピー + 勾配で 1 トークンあたり約 0.5MB になるため)。値は変わらない(総和して割るだけ)
+        xf = x.reshape(-1, x.size(-1))
+        tf = targets.reshape(-1)
+        n = self.loss_chunk_tokens or LOSS_CHUNK_SEQS * T
         total = x.new_zeros((), dtype=torch.float32)
-        n = self.loss_chunk_seqs   # 小さい GPU では 1 にして logits(48k 語彙)のピークを下げる
-        for xs, ts in zip(x.split(n, dim=0), targets.split(n, dim=0)):
+        for xs, ts in zip(xf.split(n, dim=0), tf.split(n, dim=0)):
             total = total + checkpoint(self._chunk_loss, xs, ts, use_reentrant=False)
         return None, total / targets.numel()
 
     def _chunk_loss(self, x, targets):
         logits = self.lm_head(x)
-        return F.cross_entropy(logits.reshape(-1, logits.size(-1)).float(), targets.reshape(-1), reduction="sum")
+        return F.cross_entropy(logits.float(), targets, reduction="sum")
 
     @torch.no_grad()
     def generate(self, idx, max_new_tokens, temperature=1.0, top_p=1.0, eos_id=None):
