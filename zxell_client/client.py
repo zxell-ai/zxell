@@ -198,8 +198,10 @@ class Trainer:
             if hashlib.sha256(dl.content).hexdigest() != want:
                 raise RuntimeError("重み v%d の checksum 不一致" % version)
             path.write_bytes(dl.content)
-            # 古いキャッシュは 2 版分だけ残す
-            for old in sorted(self.cache.glob("weights_v*.pt"))[:-2]:
+            # キャッシュは今書いた版 + 直近 1 版だけ残す(更新時刻順。版番号順だと、別サーバやスモークの残骸が
+            # 大きい番号で残っているときに今書いた版を消してしまう: 2026-12-31 のスモークで発生)
+            others = sorted((q for q in self.cache.glob("weights_v*.pt") if q != path), key=lambda q: q.stat().st_mtime)
+            for old in others[:-1]:
                 old.unlink(missing_ok=True)
         obj = self.W.load_file(path, expect_kind="weights")
         return obj["tensors"], obj["config"]
@@ -211,6 +213,7 @@ class Trainer:
         log("シャード %s が無いので取得します" % name)
         dl = self.api.get("/api/shards/" + name)
         dl.raise_for_status()
+        self.shards_dir.mkdir(parents=True, exist_ok=True)
         p.write_bytes(dl.content)
         return p
 

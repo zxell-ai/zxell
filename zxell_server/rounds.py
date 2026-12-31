@@ -200,6 +200,7 @@ def _task_payload(run, rnd, sl):
         "model": c["model"], "wd": 0.1, "clip": 1.0,
         **({"loss_chunk_tokens": int(klass["loss_chunk_tokens"])} if klass.get("loss_chunk_tokens") else {}),
         **({"grad_checkpoint": True} if klass.get("grad_checkpoint") else {}),
+        **({"cpu_optimizer": True} if klass.get("cpu_optimizer") else {}),
     }
 
 

@@ -78,12 +78,18 @@ first and then trains (with a single client, a lower priority would starve the e
 server needs no torch. Round closing happens inside the API calls themselves (task lease, result submission, status),
 serialized with a lock and `SELECT ... FOR UPDATE` on the run row.
 
+Per-class options (`large` / `small`): `batch`, `grad_accum`, `dtype` (`bf16` / `fp16` / `fp32`), `fraction` (small only: 1/N of a
+shard per task), and the small-GPU knobs passed through to `zxell_model/local_train.py`: `loss_chunk_tokens` (chunk the
+48k-vocab logits by token rows), `grad_checkpoint` (recompute each block in backward) and `cpu_optimizer` (fp32 master
+weights and AdamW state on the CPU). The S preset fits a 2 GB GTX 1050 with the values in the example below.
+
 ```bash
 curl -s -X POST -H "$ADMIN" -H 'Content-Type: application/json' localhost:8000/api/runs -d '{
   "name": "S_fedavg", "preset": "S", "total_tokens": 2949120000,
   "lr": {"peak": 6e-4, "min_ratio": 0.1, "warmup_tokens": 16384000},
   "large": {"batch": 32, "grad_accum": 1, "dtype": "bf16"},
-  "small": {"batch": 8, "grad_accum": 4, "dtype": "fp16", "fraction": 16},
+  "small": {"batch": 4, "grad_accum": 8, "dtype": "fp32", "fraction": 16,
+            "loss_chunk_tokens": 512, "grad_checkpoint": true, "cpu_optimizer": true},
   "eval_every_rounds": 5, "eval_max_tokens": 1000000, "deadline_seconds": 3600}'
 curl -s -H "$ADMIN" localhost:8000/api/runs/1
 ```

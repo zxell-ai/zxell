@@ -100,11 +100,22 @@ def run_local_training(config, base_tensors, task, shards_dir, device, client_st
     ac_dtype = _autocast(device, task.get("dtype", "bf16"))
     scaler = torch.amp.GradScaler("cuda") if ac_dtype == torch.float16 else None
 
-    decay = [p for n, p in model.named_parameters() if p.dim() >= 2]
-    no_decay = [p for n, p in model.named_parameters() if p.dim() < 2]
+    params = list(model.parameters())
+    cpu_opt = bool(task.get("cpu_optimizer"))
+    if cpu_opt:
+        # 2GB GPU 向け: fp32 マスター重みと AdamW 状態(S で 348MB)を CPU に置き、GPU には重みと勾配だけを残す。
+        # 毎ステップ勾配を CPU へ、更新後の重みを GPU へ戻す(S で 116MB ずつ、数十 ms)。fp16 の GradScaler とは併用しない
+        if scaler is not None:
+            raise ValueError("cpu_optimizer は fp16 と併用できません(dtype は fp32 か bf16 に)")
+        master = [p.detach().to("cpu", copy=True).float() for p in params]
+        opt_params = master
+    else:
+        opt_params = params
+    decay = [p for p in opt_params if p.dim() >= 2]
+    no_decay = [p for p in opt_params if p.dim() < 2]
     opt = torch.optim.AdamW([{"params": decay, "weight_decay": task.get("wd", 0.1)},
                              {"params": no_decay, "weight_decay": 0.0}],
-                            lr=task["lr"]["peak"], betas=(0.9, 0.95), fused=(device.type == "cuda"))
+                            lr=task["lr"]["peak"], betas=(0.9, 0.95), fused=(device.type == "cuda" and not cpu_opt))
     if client_state and client_state.get("optimizer") and client_state.get("config") == config.to_dict():
         try:
             opt.load_state_dict(client_state["optimizer"])
@@ -131,15 +142,25 @@ def run_local_training(config, base_tensors, task, shards_dir, device, client_st
             else:
                 (loss / accum).backward()
             loss_acc += loss.item() / accum
-        if scaler:
-            scaler.unscale_(opt)
-        torch.nn.utils.clip_grad_norm_(model.parameters(), task.get("clip", 1.0))
-        if scaler:
-            scaler.step(opt)
-            scaler.update()
-        else:
+        if cpu_opt:
+            for p, m in zip(params, master):
+                m.grad = p.grad.to("cpu")
+            torch.nn.utils.clip_grad_norm_(master, task.get("clip", 1.0))
             opt.step()
-        opt.zero_grad(set_to_none=True)
+            for p, m in zip(params, master):
+                p.data.copy_(m, non_blocking=True)
+            for p in params:
+                p.grad = None
+        else:
+            if scaler:
+                scaler.unscale_(opt)
+            torch.nn.utils.clip_grad_norm_(model.parameters(), task.get("clip", 1.0))
+            if scaler:
+                scaler.step(opt)
+                scaler.update()
+            else:
+                opt.step()
+            opt.zero_grad(set_to_none=True)
         losses.append(loss_acc)
         if (step + 1) % max(1, task["steps"] // 10) == 0 or step == 0:
             log("local step %d/%d loss %.4f lr %.2e" % (step + 1, task["steps"], loss_acc, lr))
@@ -153,7 +174,8 @@ def run_local_training(config, base_tensors, task, shards_dir, device, client_st
         "loss_mean": round(float(np.mean(losses)), 4),
         "elapsed_s": round(elapsed, 1), "tok_per_s": round(task["steps"] * tokens_per_step / max(elapsed, 1e-6)),
         "delta_norm": round(delta_norm(d), 4), "device": str(device),
-        "dtype": task.get("dtype", "bf16"),
+        "dtype": task.get("dtype", "bf16"), "cpu_optimizer": cpu_opt,
+        "grad_checkpoint": bool(model.grad_checkpoint), "loss_chunk_tokens": model.loss_chunk_tokens,
     }
     new_state = {"optimizer": opt.state_dict(), "config": config.to_dict()}
     return d, metrics, new_state
