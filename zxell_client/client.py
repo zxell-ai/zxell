@@ -168,6 +168,10 @@ def ensure_registered(server, name, state_file, host_header, vram_gb_override):
 # ---------- 学習まわり(zxell_model を遅延 import) ----------
 
 
+class GpuError(RuntimeError):
+    """GPU(CUDA)側の障害。プロセスの再起動、場合によってはマシンの再起動が必要。"""
+
+
 class Trainer:
     """重みのキャッシュ・optimizer 状態の持ち越し・zxell_model の呼び出しをまとめる。"""
 
@@ -183,7 +187,13 @@ class Trainer:
         self.shards_dir = Path(shards_dir)
         self.cache = Path(cache_dir)
         self.cache.mkdir(parents=True, exist_ok=True)
-        self.device = device if device != "auto" else ("cuda" if torch.cuda.is_available() else "cpu")
+        if device == "auto":
+            # GPU 前提の既定。CUDA が初期化できないときに黙って CPU へ落ちると、small のスライス 1 個に
+            # 数時間かかってラウンドを deadline まで止めてしまうので、明示の --device cpu 以外では終了する
+            if not torch.cuda.is_available():
+                raise GpuError("CUDA を初期化できません(ドライバがデバイスを見失った可能性)。CPU で学習するなら --device cpu を明示してください")
+            device = "cuda"
+        self.device = device
         self._client_state = {}
 
     def weights(self, version):
@@ -393,5 +403,10 @@ if __name__ == "__main__":
         sys.exit(0)
     except RuntimeError as e:
         log("エラー: %s" % e)
+        if isinstance(e, GpuError) or "CUDA" in str(e) or "cuda" in type(e).__name__.lower():
+            log("GPU 側のエラーです(ドライバのリセット、または VRAM 不足)。このプロセスでは続けられないので終了します。"
+                "CUDA が復旧していればクライアントの再起動だけで復帰できます(README の自動再起動の例を参照)。"
+                "復旧しない場合はマシンの再起動が必要です")
+            sys.exit(3)
         log("サーバ側の障害・メンテナンスの可能性があります。時間をおいて再実行してください")
         sys.exit(1)

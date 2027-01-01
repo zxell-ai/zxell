@@ -55,7 +55,7 @@ a missing shard is downloaded on demand).
 | `--klass` | `ZXELL_CLIENT_CLASS` | (server decides from VRAM) | `large` (whole-shard tasks) or `small` (1/16-shard tasks) |
 | `--shards` | `ZXELL_SHARDS_DIR` | (none = no training) | Directory with the shards |
 | `--model-dir` | `ZXELL_MODEL_DIR` | `../zxell_model` | Where `zxell_model` lives |
-| `--device` | `ZXELL_DEVICE` | `auto` | `cuda` / `cpu` |
+| `--device` | `ZXELL_DEVICE` | `auto` | `auto` = CUDA, and exit with an error if CUDA cannot be initialized; pass `cpu` explicitly to train on the CPU |
 | `--cache-dir` | `ZXELL_CACHE_DIR` | `~/.zxell/cache` | Weight cache and the carried-over optimizer state |
 | `--state-file` | `ZXELL_STATE_FILE` | `~/.zxell/client.json` | Where the API key is stored |
 | `--poll` | `ZXELL_POLL_SECONDS` | 30 | Polling interval in seconds when there is no task or approval is pending |
@@ -65,6 +65,18 @@ a missing shard is downloaded on demand).
 Network errors and server 5xx responses are retried automatically with exponential backoff (up to 60 seconds × 5 attempts).
 A 409 on result submission means the server did not accept it (lease lost, or the base weight version moved on because
 the round was already closed); the task's slice is re-issued by the server in a later round.
+
+Exit codes: 0 normal end, 1 server-side trouble, 3 GPU error (CUDA could not be initialized, or a CUDA error such as a
+driver reset or out-of-memory during a task). A GPU error cannot be recovered inside the process, so the client exits;
+if the driver has recovered, restarting the client is enough, otherwise the machine needs a reboot. For unattended
+operation wrap the client in a restart loop, e.g. PowerShell
+
+```powershell
+while ($true) { python client.py --server ... --shards ... --klass small --types train; if ($LASTEXITCODE -eq 0) { break }; Start-Sleep -Seconds 60 }
+```
+
+or bash `until python client.py ...; do sleep 60; done`. The server treats a vanished client like any other dropout:
+its task is cancelled when the round hits its deadline and the slice is re-issued in the next round.
 
 ## Notes for use on the same LAN as the server
 

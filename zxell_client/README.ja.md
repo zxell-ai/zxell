@@ -55,7 +55,7 @@ python client.py --shards C:\zxell-shards --server http://192.168.1.2 --host-hea
 | `--klass` | `ZXELL_CLIENT_CLASS` | （サーバが VRAM から判定） | `large`（シャード 1 個のタスク）/ `small`（1/16 シャードのタスク） |
 | `--shards` | `ZXELL_SHARDS_DIR` | （なし = 学習しない） | シャードのディレクトリ |
 | `--model-dir` | `ZXELL_MODEL_DIR` | `../zxell_model` | `zxell_model` の場所 |
-| `--device` | `ZXELL_DEVICE` | `auto` | `cuda` / `cpu` |
+| `--device` | `ZXELL_DEVICE` | `auto` | `auto` = CUDA を使い、初期化できなければエラー終了。CPU で学習するなら `cpu` を明示 |
 | `--cache-dir` | `ZXELL_CACHE_DIR` | `~/.zxell/cache` | 重みキャッシュと持ち越す optimizer 状態 |
 | `--state-file` | `ZXELL_STATE_FILE` | `~/.zxell/client.json` | API キーの保存先 |
 | `--poll` | `ZXELL_POLL_SECONDS` | 30 | タスク無し/承認待ち時のポーリング間隔（秒） |
@@ -65,6 +65,17 @@ python client.py --shards C:\zxell-shards --server http://192.168.1.2 --host-hea
 通信エラー・サーバ 5xx は指数バックオフ（最大 60 秒 × 5 回）で自動リトライする。
 結果提出の 409 は「受理されなかった」（リース喪失、またはラウンドが既に締まって基準版が進んだ）の意味で、
 そのタスクのスライスはサーバが後のラウンドで再発行する。
+
+終了コード: 0 正常終了、1 サーバ側の障害、3 GPU エラー（CUDA を初期化できない、またはタスク中のドライバリセット・VRAM 不足などの
+CUDA エラー）。GPU エラーはプロセス内では回復できないので終了する。ドライバが復旧していればクライアントの再起動だけで復帰でき、
+復旧していなければマシンの再起動が必要。無人運転では再起動ループで包む。PowerShell なら
+
+```powershell
+while ($true) { python client.py --server ... --shards ... --klass small --types train; if ($LASTEXITCODE -eq 0) { break }; Start-Sleep -Seconds 60 }
+```
+
+bash なら `until python client.py ...; do sleep 60; done`。消えたクライアントはサーバから見れば普通の脱落で、
+ラウンドの deadline でタスクが cancelled になり、スライスは次のラウンドで再発行される。
 
 ## サーバと同一 LAN 内から使う場合の注意
 
