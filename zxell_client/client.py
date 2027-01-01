@@ -41,7 +41,7 @@ CLIENT_VERSION = "v2-fedavg"
 
 
 def log(msg):
-    print("%s %s" % (LOG_PREFIX, msg), flush=True)
+    print("%s %s %s" % (time.strftime("%H:%M:%S"), LOG_PREFIX, msg), flush=True)
 
 
 # ---------- 設定・状態ファイル ----------
@@ -209,6 +209,16 @@ class Trainer:
             device = "cuda"
         self.device = device
         self._client_state = {}
+
+    def gpu_keepalive(self):
+        """タスク待ちの間も数十秒おきに GPU に小さな仕事を投げ、アイドルが続かないようにする。
+        (GTX 1050 搭載機で、数分のアイドル後の最初の CUDA 呼び出しがデバイス消失で失敗する事象への対策。
+        デバイスが既に落ちていればここで CUDA エラーになり、タスクを取る前に終了コード 3 で止まる)"""
+        if self.device != "cuda":
+            return
+        import torch
+        torch.empty(1, device="cuda").add_(1)
+        torch.cuda.synchronize()
 
     def weights(self, version):
         """版 version の重み(fp32 dict)を取得。ファイルキャッシュあり。checksum を照合する。"""
@@ -398,6 +408,8 @@ def main():
             if args.once:
                 log("キューが空になったため終了します（--once）")
                 return 0
+            if trainer is not None:
+                trainer.gpu_keepalive()
             time.sleep(args.poll)
         elif resp.status_code == 403:  # 未承認（pending / disabled）
             log("承認待ちです（%s）。%d 秒後に再確認します" % (resp.json().get("detail", ""), args.poll))
