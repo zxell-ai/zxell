@@ -168,6 +168,20 @@ def ensure_registered(server, name, state_file, host_header, vram_gb_override):
 # ---------- 学習まわり(zxell_model を遅延 import) ----------
 
 
+def keep_awake():
+    """Windows: このプロセスが生きている間はシステムのスリープ(Modern Standby のアイドルタイムアウト)を抑止する。
+    タスクの合間にスリープへ入ると dGPU が落ち、次のタスクが CUDA unknown error で始まらない(再起動が必要)ため。"""
+    if sys.platform != "win32":
+        return
+    try:
+        import ctypes
+        ES_CONTINUOUS, ES_SYSTEM_REQUIRED = 0x80000000, 0x00000001
+        if ctypes.windll.kernel32.SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED):
+            log("稼働中はシステムのスリープを抑止します")
+    except Exception as e:  # noqa: BLE001 - 抑止できなくても学習はできる
+        log("スリープ抑止の設定に失敗しました(続行します): %s" % e)
+
+
 class GpuError(RuntimeError):
     """GPU(CUDA)側の障害。プロセスの再起動、場合によってはマシンの再起動が必要。"""
 
@@ -353,6 +367,7 @@ def main():
     api = Api(args.server, api_key=state["api_key"], host_header=args.host_header or None)
     trainer = None
     if args.shards:
+        keep_awake()
         trainer = Trainer(api, Path(args.model_dir), args.shards, args.cache_dir, args.device)
         log("学習を担当します: device=%s shards=%s" % (trainer.device, args.shards))
     q = []

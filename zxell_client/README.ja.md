@@ -77,6 +77,10 @@ while ($true) { python client.py --server ... --shards ... --klass small --types
 bash なら `until python client.py ...; do sleep 60; done`。消えたクライアントはサーバから見れば普通の脱落で、
 ラウンドの deadline でタスクが cancelled になり、スライスは次のラウンドで再発行される。
 
+Windows では、クライアントは稼働中システムのスリープを抑止する（電源要求。プロセス終了で解除）。タスクの合間にアイドル
+タイムアウトでモダンスタンバイに入ると dGPU が落ち、次のタスクが `CUDA error: unknown error` で始まらず、マシンの再起動が
+必要になるため。画面は消えても構わない。
+
 ## サーバと同一 LAN 内から使う場合の注意
 
 `https://api.zxell.ai` は外部の公開経路を通しているので、LAN 内のマシンからもそのままつながる。

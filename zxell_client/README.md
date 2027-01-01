@@ -78,6 +78,10 @@ while ($true) { python client.py --server ... --shards ... --klass small --types
 or bash `until python client.py ...; do sleep 60; done`. The server treats a vanished client like any other dropout:
 its task is cancelled when the round hits its deadline and the slice is re-issued in the next round.
 
+On Windows the client keeps the system from sleeping while it runs (a power request, released when the process exits):
+Modern Standby entered on idle timeout between two tasks powers down the discrete GPU, and the next task then fails
+with `CUDA error: unknown error` until the machine is rebooted. Keeping the display on is not required.
+
 ## Notes for use on the same LAN as the server
 
 `https://api.zxell.ai` goes through an external public route, so machines on the LAN can also
